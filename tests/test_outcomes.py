@@ -6,7 +6,7 @@ import pytest
 
 from src.db import create_tables, insert_signal
 from src.outcomes import process_outcomes
-from src.prices import CsvPriceProvider
+from src.prices import CsvPriceProvider, Quote
 from src.report import print_report
 
 
@@ -32,14 +32,14 @@ def _database(tmp_path):
     return db_path
 
 
-def _insert_signal(db_path, signal="BUY", confidence=0.65):
+def _insert_signal(db_path, signal="BUY", confidence=0.65, horizon="1d"):
     return insert_signal(
         db_path,
         item_id=None,
         symbol="ACME",
         signal=signal,
         confidence=confidence,
-        horizon="1d",
+        horizon=horizon,
         rationale="Fictional test signal.",
         model_name="fake-model",
         prompt_version="v1",
@@ -98,8 +98,8 @@ def test_horizon_that_has_not_elapsed_is_not_recorded(tmp_path):
 
 
 class _MissingHorizonPrice:
-    def get_price(self, symbol, when):
-        return 100.0 if when == SIGNAL_TIME else None
+    def get_quote(self, symbol, when):
+        return Quote(100.0, SIGNAL_TIME) if when == SIGNAL_TIME else None
 
 
 def test_missing_price_is_skipped_and_logged(tmp_path, caplog):
@@ -112,6 +112,26 @@ def test_missing_price_is_skipped_and_logged(tmp_path, caplog):
     assert processed == 0
     assert _outcomes(db_path) == []
     assert "missing horizon price" in caplog.text
+
+
+@pytest.mark.parametrize("stale_side", ["start", "end"])
+def test_stale_quotes_are_skipped_and_logged(tmp_path, caplog, stale_side):
+    db_path = _database(tmp_path)
+    horizon = "5d" if stale_side == "end" else "1d"
+    _insert_signal(db_path, horizon=horizon)
+    horizon_time = SIGNAL_TIME + timedelta(days=5 if horizon == "5d" else 1)
+    quotes = (
+        [(SIGNAL_TIME - timedelta(days=5), "ACME", 100.0), (horizon_time, "ACME", 110.0)]
+        if stale_side == "start"
+        else [(SIGNAL_TIME, "ACME", 100.0)]
+    )
+
+    with caplog.at_level(logging.WARNING):
+        processed = process_outcomes(db_path, _provider(tmp_path, quotes), horizon_time)
+
+    assert processed == 0
+    assert _outcomes(db_path) == []
+    assert f"stale {stale_side} quote" in caplog.text
 
 
 @pytest.mark.parametrize(

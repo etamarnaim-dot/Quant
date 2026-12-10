@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import email.utils
+import logging
 import os
 import re
 import time
@@ -247,7 +248,11 @@ class PublicFeedNewsSource(NewsSource):
     ) -> None:
         self.symbols = tuple(dict.fromkeys(str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()))
         candidate_user_agent = sec_user_agent or os.getenv("SEC_USER_AGENT")
-        contact_email = email.utils.parseaddr(candidate_user_agent or "")[1].casefold()
+        email_matches = re.findall(
+            r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])",
+            candidate_user_agent or "",
+        )
+        contact_email = email_matches[0].casefold() if len(email_matches) == 1 else ""
         email_domain = contact_email.rsplit("@", 1)[-1]
         is_example_domain = any(
             email_domain == domain or email_domain.endswith("." + domain)
@@ -259,10 +264,12 @@ class PublicFeedNewsSource(NewsSource):
             and contact_email
             and not is_example_domain
             and "your.name" not in candidate_user_agent.casefold()
+            and "your-real-domain" not in candidate_user_agent.casefold()
             else None
         )
         self.timeout = timeout
         self._last_sec_request = 0.0
+        self.source_errors: dict[str, int] = {}
 
     def _fetch(self, url: str, *, user_agent: str) -> bytes:
         req = request.Request(url, headers={"User-Agent": user_agent})
@@ -308,8 +315,12 @@ class PublicFeedNewsSource(NewsSource):
                         symbol,
                     )
                 )
-            except (error.URLError, ElementTree.ParseError, DefusedXmlException, ValueError, TimeoutError):
-                pass
+            except (error.URLError, ElementTree.ParseError, DefusedXmlException, ValueError, TimeoutError) as source_error:
+                self.source_errors["PublicFeedNewsSource"] = self.source_errors.get("PublicFeedNewsSource", 0) + 1
+                logging.getLogger(__name__).warning(
+                    "News source PublicFeedNewsSource failed: %s",
+                    type(source_error).__name__,
+                )
 
             if self.sec_user_agent:
                 try:
@@ -328,14 +339,20 @@ class PublicFeedNewsSource(NewsSource):
                     cik = cik_by_symbol.get(symbol)
                     if cik:
                         articles.extend(parse_sec_atom(self._fetch_sec(symbol, cik), symbol))
-                except (error.URLError, ElementTree.ParseError, DefusedXmlException, ValueError, TimeoutError, KeyError):
+                except (error.URLError, ElementTree.ParseError, DefusedXmlException, ValueError, TimeoutError, KeyError) as source_error:
                     cik_by_symbol = cik_by_symbol or {}
+                    self.source_errors["PublicFeedNewsSource"] = self.source_errors.get("PublicFeedNewsSource", 0) + 1
+                    logging.getLogger(__name__).warning(
+                        "News source PublicFeedNewsSource failed: %s",
+                        type(source_error).__name__,
+                    )
         return articles
 
 
 class FeedRegistry:
     def __init__(self, sources: Iterable[NewsSource] | None = None) -> None:
         self._sources: list[NewsSource] = list(sources or ())
+        self.source_errors: dict[str, int] = {}
 
     def register(self, source: NewsSource) -> None:
         self._sources.append(source)
@@ -343,10 +360,23 @@ class FeedRegistry:
     def fetch_articles(self) -> list[dict[str, object]]:
         articles: list[dict[str, object]] = []
         for source in self._sources:
-            for item in source.fetch_articles():
+            source_name = type(source).__name__
+            try:
+                items = source.fetch_articles()
+            except Exception as error:
+                self.source_errors[source_name] = self.source_errors.get(source_name, 0) + 1
+                logging.getLogger(__name__).warning(
+                    "News source %s failed: %s",
+                    source_name,
+                    type(error).__name__,
+                )
+                continue
+            for item in items:
                 if not isinstance(item, dict):
                     continue
                 articles.append(normalize_news_article(item, default_source=getattr(source, "__class__", type(source)).__name__))
+            for name, count in getattr(source, "source_errors", {}).items():
+                self.source_errors[name] = self.source_errors.get(name, 0) + count
         return articles
 
 

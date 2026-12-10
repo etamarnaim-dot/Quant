@@ -21,8 +21,10 @@ from src.dashboard_data import (
     resolved_outcomes,
     risk_events,
     signal_counts,
+    strategy_rankings,
 )
 from src.db import create_tables, insert_signal
+from src.research_runner import summarize_strategy_performance
 
 
 DATA_FUNCTIONS = {
@@ -66,6 +68,72 @@ def test_missing_database_returns_empty_data_without_creating_file(tmp_path):
     status = health(db_path, tmp_path / "KILL")
     assert status["database_size_bytes"] == 0
     assert status["last_signal_time"] is None
+
+
+def test_strategy_leaderboard_uses_only_resolved_trades_and_shared_results(tmp_path):
+    db_path = tmp_path / "leaderboard.db"
+    create_tables(db_path)
+    outcome_rows = []
+    for index in range(30):
+        signal_id = insert_signal(
+            db_path,
+            item_id=None,
+            symbol=f"A{index}",
+            signal="BUY",
+            confidence=0.8,
+            horizon="1d",
+            rationale="fixture",
+            model_name="alpha",
+            prompt_version="v1",
+            created_at=f"2026-01-{(index % 28) + 1:02d}T10:00:00Z",
+        )
+        outcome_rows.append((signal_id, "1d", 101.0, 0.1, 0, "2026-02-01T10:00:00Z"))
+    for signal_type, no_trade in (("HOLD", 0), ("SELL", 1)):
+        signal_id = insert_signal(
+            db_path,
+            item_id=None,
+            symbol=signal_type,
+            signal=signal_type,
+            confidence=0.5,
+            horizon="1d",
+            rationale="excluded fixture",
+            model_name="alpha",
+            prompt_version="v1",
+            created_at="2026-01-01T10:00:00Z",
+        )
+        outcome_rows.append((signal_id, "1d", 120.0, 0.9, no_trade, "2026-02-01T10:00:00Z"))
+    for index in range(29):
+        signal_id = insert_signal(
+            db_path,
+            item_id=None,
+            symbol=f"B{index}",
+            signal="SELL",
+            confidence=0.7,
+            horizon="5d",
+            rationale="fixture",
+            model_name="beta",
+            prompt_version="v1",
+            created_at="2026-01-01T10:00:00Z",
+        )
+        outcome_rows.append((signal_id, "5d", 90.0, -0.1, 0, "2026-02-01T10:00:00Z"))
+    with sqlite3.connect(db_path) as connection:
+        connection.executemany(
+            "INSERT INTO outcomes (signal_id, horizon_checked, price_at_check, return_pct, no_trade, checked_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            outcome_rows,
+        )
+
+    dashboard = strategy_rankings(db_path).to_dict(orient="records")
+    research = summarize_strategy_performance(db_path)
+
+    assert dashboard == research
+    assert [row["model_name"] for row in dashboard] == ["alpha", "beta"]
+    assert dashboard[0]["n_resolved"] == 30
+    assert dashboard[0]["average_return"] == pytest.approx(0.1)
+    assert dashboard[0]["win_rate"] == 1.0
+    assert dashboard[1]["n_resolved"] == 29
+    assert dashboard[1]["average_return"] is None
+    assert dashboard[1]["win_rate"] is None
 
 
 def _sample_database(db_path):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+from src.news import ingest_news_articles
 from src.research_runner import ResearchConfig, run_research_cycle
 from src.strategies import StrategyRegistry, get_default_registry
 
@@ -70,6 +71,19 @@ def test_repeated_same_day_cycle_does_not_duplicate_unchanged_signals(tmp_path):
     config = ResearchConfig(symbols=("ACME",), strategy_names=("momentum",), lookback_days=30)
 
     first = run_research_cycle(db_path=db_path, price_provider=provider, config=config, now=now)
+    ingest_news_articles(
+        db_path,
+        [
+            {
+                "source": "fixture",
+                "title": "ACME earnings beat and strong growth",
+                "content": "ACME beats earnings with strong growth.",
+                "published_at": "2026-01-15T11:00:00Z",
+                "symbols": ["ACME"],
+                "url": "https://example.com/acme-second-cycle",
+            }
+        ],
+    )
     second = run_research_cycle(db_path=db_path, price_provider=provider, config=config, now=now)
 
     assert first

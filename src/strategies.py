@@ -60,24 +60,6 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(value, high))
 
 
-def _price_history_summary(history: list[tuple[datetime, float]], now: datetime) -> tuple[float, float, float]:
-    if not history:
-        raise ValueError("price history is empty")
-    current_price = history[-1][1]
-    if len(history) >= 5:
-        short_price = history[-5][1]
-        short_return = (current_price - short_price) / short_price if short_price else 0.0
-    else:
-        short_return = 0.0
-    if len(history) >= 20:
-        long_price = history[-20][1]
-        long_return = (current_price - long_price) / long_price if long_price else 0.0
-    else:
-        long_return = short_return
-    average_price = sum(price for _, price in history) / len(history)
-    return current_price, short_return, long_return, average_price
-
-
 def momentum_strategy(symbol: str, history: list[tuple[datetime, float]], now: datetime) -> ResearchSignal | None:
     if len(history) < 2:
         return None

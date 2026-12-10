@@ -24,10 +24,22 @@ class FakePriceRefresher:
             "2026-01-03T15:00:00Z,MSFT,102\n"
             "2026-01-01T15:00:00Z,NVDA,100\n"
             "2026-01-02T15:00:00Z,NVDA,120\n"
-            "2026-01-03T15:00:00Z,NVDA,80\n",
+            "2026-01-03T15:00:00Z,NVDA,80\n"
+            "2026-01-01T15:00:00Z,ACME,100\n"
+            "2026-01-02T15:00:00Z,ACME,150\n"
+            "2026-01-03T15:00:00Z,ACME,50\n"
+            "2026-01-01T15:00:00Z,ZZ1,100\n"
+            "2026-01-02T15:00:00Z,ZZ1,300\n"
+            "2026-01-03T15:00:00Z,ZZ1,30\n"
+            "2026-01-01T15:00:00Z,ZZ2,100\n"
+            "2026-01-02T15:00:00Z,ZZ2,400\n"
+            "2026-01-03T15:00:00Z,ZZ2,20\n"
+            "2026-01-01T15:00:00Z,ZZ3,100\n"
+            "2026-01-02T15:00:00Z,ZZ3,500\n"
+            "2026-01-03T15:00:00Z,ZZ3,10\n",
             encoding="utf-8",
         )
-        return 9
+        return 21
 
 
 def test_autonomous_cycle_uses_volatility_watchlist_for_news_and_research(tmp_path):
@@ -50,7 +62,7 @@ def test_autonomous_cycle_uses_volatility_watchlist_for_news_and_research(tmp_pa
 
     assert result["watchlist"] == ["NVDA", "AAPL"]
     assert news_calls == [("NVDA", "AAPL")]
-    assert result["price_rows_added"] == 9
+    assert result["price_rows_added"] == 21
     assert result["signals_generated"] >= 1
 
 

@@ -4,3 +4,4 @@
 __pycache__/
 KILL
 reports/
+data/*.csv

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from datetime import datetime, timezone
 
 from src.broker import SimBroker
@@ -16,7 +17,14 @@ class Clock:
 
 
 def _make_price_provider():
-    return CsvPriceProvider("data/prices.csv")
+    return CsvPriceProvider("tests/fixtures/prices.csv")
+
+
+def test_test_fixture_is_separate_from_runtime_prices():
+    fixture = Path("tests/fixtures/prices.csv")
+
+    assert fixture.is_file()
+    assert fixture.read_text(encoding="utf-8").startswith("timestamp,symbol,price\n")
 
 
 def test_broker_keeps_day_start_equity_constant_within_same_day():

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .db import DatabasePath, create_tables, insert_signal
+from .leaderboard import strategy_leaderboard
 from .strategies import StrategyRegistry, get_default_registry
 
 
@@ -85,54 +86,7 @@ def _fallback_registry() -> StrategyRegistry:
 
 
 def summarize_strategy_performance(db_path: DatabasePath = "data/research.db") -> list[dict[str, object]]:
-    path = Path(db_path)
-    if not path.exists():
-        return []
-
-    with sqlite3.connect(path) as connection:
-        connection.row_factory = sqlite3.Row
-        tables = {
-            row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        }
-        if "signals" not in tables:
-            return []
-
-        rows = connection.execute(
-            """
-            SELECT
-                s.model_name,
-                COUNT(*) AS signal_count,
-                AVG(s.confidence) AS average_confidence,
-                SUM(CASE WHEN s.signal = 'BUY' THEN 1 ELSE 0 END) AS buy_count,
-                SUM(CASE WHEN s.signal = 'SELL' THEN 1 ELSE 0 END) AS sell_count,
-                SUM(CASE WHEN s.signal = 'HOLD' THEN 1 ELSE 0 END) AS hold_count,
-                AVG(CASE WHEN o.return_pct IS NULL THEN NULL ELSE o.return_pct END) AS average_return,
-                AVG(CASE WHEN o.return_pct IS NOT NULL AND o.return_pct > 0 THEN 1.0 ELSE 0.0 END) AS win_rate
-            FROM signals AS s
-            LEFT JOIN outcomes AS o ON o.signal_id = s.id
-            GROUP BY s.model_name
-            ORDER BY signal_count DESC, average_confidence DESC, average_return DESC NULLS LAST
-            """
-        ).fetchall()
-
-    summary: list[dict[str, object]] = []
-    for row in rows:
-        summary.append(
-            {
-                "model_name": row["model_name"],
-                "signal_count": int(row["signal_count"] or 0),
-                "buy_count": int(row["buy_count"] or 0),
-                "sell_count": int(row["sell_count"] or 0),
-                "hold_count": int(row["hold_count"] or 0),
-                "average_confidence": float(row["average_confidence"] or 0.0),
-                "average_return": None if row["average_return"] is None else float(row["average_return"]),
-                "win_rate": None if row["win_rate"] is None else float(row["win_rate"]),
-            }
-        )
-    return summary
+    return strategy_leaderboard(db_path)
 
 
 def summarize_strategy_drift(db_path: DatabasePath = "data/research.db") -> list[dict[str, object]]:
@@ -253,23 +207,19 @@ def run_research_cycle(
                     f"{confidence_adjustment:+.3f}."
                 )
             payload["horizon"] = signal.horizon
-            payload["created_at"] = resolved_now.isoformat()
+            resolved_utc = resolved_now.astimezone(timezone.utc)
+            payload["created_at"] = resolved_utc.isoformat()
             with sqlite3.connect(db_path) as connection:
                 duplicate = connection.execute(
-                    "SELECT 1 FROM signals WHERE symbol = ? AND signal = ? "
-                    "AND confidence = ? AND horizon = ? AND rationale = ? "
+                    "SELECT 1 FROM signals WHERE symbol = ? "
                     "AND model_name = ? AND prompt_version = ? "
-                    "AND price_at_signal IS ? AND date(created_at) = ? LIMIT 1",
+                    "AND horizon = ? AND date(created_at) = ? LIMIT 1",
                     (
                         payload["symbol"],
-                        payload["signal"],
-                        payload["confidence"],
-                        payload["horizon"],
-                        payload["rationale"],
                         payload["model_name"],
                         payload["prompt_version"],
-                        payload["price_at_signal"],
-                        resolved_now.date().isoformat(),
+                        payload["horizon"],
+                        resolved_utc.date().isoformat(),
                     ),
                 ).fetchone()
             if duplicate is not None:

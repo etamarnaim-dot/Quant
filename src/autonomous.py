@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import logging
 import time
@@ -38,6 +39,37 @@ NewsFetcher = Callable[..., list[dict[str, object]]]
 logger = logging.getLogger(__name__)
 
 
+def _latest_fresh_symbols(
+    price_path: str | Path,
+    universe: tuple[str, ...],
+    now: datetime,
+) -> tuple[set[str], int]:
+    latest: dict[str, datetime] = {}
+    all_symbols: set[str] = set()
+    with Path(price_path).open(newline="", encoding="utf-8") as csv_file:
+        reader = csv.DictReader(csv_file)
+        if not {"timestamp", "symbol"} <= set(reader.fieldnames or ()):
+            return set(), 0
+        for row in reader:
+            symbol = str(row.get("symbol", "")).strip().upper()
+            if symbol:
+                all_symbols.add(symbol)
+            if symbol not in universe:
+                continue
+            try:
+                timestamp = datetime.fromisoformat(str(row.get("timestamp", "")).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                continue
+            if timestamp.tzinfo is None:
+                timestamp = timestamp.replace(tzinfo=timezone.utc)
+            timestamp = timestamp.astimezone(timezone.utc)
+            latest[symbol] = max(timestamp, latest.get(symbol, timestamp))
+
+    cutoff = now - timedelta(days=5)
+    fresh_symbols = {symbol for symbol, timestamp in latest.items() if timestamp >= cutoff}
+    return fresh_symbols, len(all_symbols)
+
+
 def run_autonomous_cycle(
     *,
     db_path: str | Path = DEFAULT_DB_PATH,
@@ -69,8 +101,17 @@ def run_autonomous_cycle(
         start=cycle_time - timedelta(days=history_days),
         end=cycle_time,
     )
-    rankings = volatility_rankings(price_file, limit=top_n)
-    watchlist = [str(row["symbol"]) for row in rankings]
+    configured_and_fresh, available_symbol_count = _latest_fresh_symbols(
+        price_file,
+        symbols,
+        cycle_time,
+    )
+    rankings = volatility_rankings(price_file, limit=max(top_n, available_symbol_count))
+    watchlist = [
+        str(row["symbol"])
+        for row in rankings
+        if str(row["symbol"]) in configured_and_fresh
+    ][:top_n]
     if not watchlist:
         raise RuntimeError("no symbols have enough price history to rank")
 
@@ -102,6 +143,7 @@ def run_autonomous_cycle(
         "watchlist": watchlist,
         "price_rows_added": rows_added,
         "news_items_ingested": len(news_items),
+        "source_errors": getattr(news_items, "source_errors", {}),
         "signals_generated": research["signals_generated"],
         "signals": research["signals"],
         "strategy_ranking": research["strategy_ranking"],

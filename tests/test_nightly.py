@@ -7,6 +7,7 @@ import pytest
 
 from src import nightly
 from src.db import create_tables, insert_signal, log_risk_decision
+from src.prices import Quote
 from src.risk import ProposedTrade, RiskDecision
 
 
@@ -19,6 +20,9 @@ class Prices:
 
     def get_price(self, symbol, when):
         return 100.0
+
+    def get_quote(self, symbol, when):
+        return Quote(100.0, when)
 
 
 class BadTimestampPrices(Prices):

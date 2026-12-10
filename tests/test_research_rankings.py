@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timezone
 
+from src.db import create_tables, insert_signal
 from src.research_runner import (
     ResearchConfig,
     run_research_cycle,
@@ -39,47 +41,39 @@ class FakePriceProvider:
 
 def test_summarize_strategy_performance_ranks_models(tmp_path):
     db_path = tmp_path / "research.db"
-
-    connection = __import__("sqlite3").connect(db_path)
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY, signal TEXT, confidence REAL, model_name TEXT, created_at TEXT)"
-    )
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS outcomes (id INTEGER PRIMARY KEY, signal_id INTEGER, return_pct REAL, no_trade INTEGER)"
-    )
-    connection.execute(
-        "INSERT INTO signals (signal, confidence, model_name, created_at) VALUES (?, ?, ?, ?)",
-        ("BUY", 0.80, "momentum", "2026-01-01T00:00:00Z"),
-    )
-    connection.execute(
-        "INSERT INTO signals (signal, confidence, model_name, created_at) VALUES (?, ?, ?, ?)",
-        ("BUY", 0.72, "momentum", "2026-01-02T00:00:00Z"),
-    )
-    connection.execute(
-        "INSERT INTO signals (signal, confidence, model_name, created_at) VALUES (?, ?, ?, ?)",
-        ("SELL", 0.65, "mean_reversion", "2026-01-03T00:00:00Z"),
-    )
-    connection.execute(
-        "INSERT INTO outcomes (signal_id, return_pct, no_trade) VALUES (?, ?, ?)",
-        (1, 0.12, 0),
-    )
-    connection.execute(
-        "INSERT INTO outcomes (signal_id, return_pct, no_trade) VALUES (?, ?, ?)",
-        (2, -0.04, 0),
-    )
-    connection.execute(
-        "INSERT INTO outcomes (signal_id, return_pct, no_trade) VALUES (?, ?, ?)",
-        (3, 0.07, 0),
-    )
-    connection.commit()
-    connection.close()
+    create_tables(db_path)
+    outcome_rows = []
+    for symbol, signal, confidence, model_name, created_at, return_pct, horizon in (
+        ("ACME", "BUY", 0.80, "momentum", "2026-01-01T00:00:00Z", 0.12, "1d"),
+        ("BETA", "BUY", 0.72, "momentum", "2026-01-02T00:00:00Z", -0.04, "1d"),
+        ("GAMMA", "SELL", 0.65, "mean_reversion", "2026-01-03T00:00:00Z", 0.07, "5d"),
+    ):
+        signal_id = insert_signal(
+            db_path,
+            item_id=None,
+            symbol=symbol,
+            signal=signal,
+            confidence=confidence,
+            horizon=horizon,
+            rationale="fixture",
+            model_name=model_name,
+            prompt_version="v1",
+            created_at=created_at,
+        )
+        outcome_rows.append((signal_id, horizon, 100.0, return_pct, "2026-02-01T00:00:00Z"))
+    with sqlite3.connect(db_path) as connection:
+        connection.executemany(
+            "INSERT INTO outcomes (signal_id, horizon_checked, price_at_check, return_pct, no_trade, checked_at) "
+            "VALUES (?, ?, ?, ?, 0, ?)",
+            outcome_rows,
+        )
 
     ranking = summarize_strategy_performance(db_path)
 
     assert len(ranking) >= 2
-    assert ranking[0]["model_name"] == "momentum"
-    assert ranking[0]["signal_count"] == 2
-    assert ranking[0]["average_confidence"] > 0.7
+    assert [row["model_name"] for row in ranking] == ["mean_reversion", "momentum"]
+    assert ranking[1]["signal_count"] == 2
+    assert ranking[1]["average_confidence"] > 0.7
 
 
 def test_run_research_cycle_returns_strategy_summary(tmp_path):

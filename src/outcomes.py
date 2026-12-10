@@ -9,6 +9,7 @@ from .prices import PriceProvider
 
 logger = logging.getLogger(__name__)
 HORIZONS = {"1d": timedelta(days=1), "5d": timedelta(days=5), "20d": timedelta(days=20)}
+MAX_QUOTE_AGE = timedelta(days=4)
 
 
 def _signal_time(value: str) -> datetime:
@@ -60,20 +61,37 @@ def process_outcomes(
                     continue
 
                 try:
-                    start_price = price_provider.get_price(signal["symbol"], start_time)
-                    end_price = price_provider.get_price(signal["symbol"], end_time)
+                    start_quote = price_provider.get_quote(signal["symbol"], start_time)
+                    end_quote = price_provider.get_quote(signal["symbol"], end_time)
                 except Exception as error:
                     logger.warning("Skipping signal %s: price lookup failed: %s", signal["id"], error)
                     continue
-                if start_price is None or end_price is None:
-                    missing = "signal-time" if start_price is None else "horizon"
-                    if start_price is None and end_price is None:
+                if start_quote is None or end_quote is None:
+                    missing = "signal-time" if start_quote is None else "horizon"
+                    if start_quote is None and end_quote is None:
                         missing = "signal-time and horizon"
                     logger.warning("Skipping signal %s: missing %s price", signal["id"], missing)
                     continue
+                stale_quote = None
+                for label, quote, target in (
+                    ("start", start_quote, start_time),
+                    ("end", end_quote, end_time),
+                ):
+                    timestamp = quote.timestamp
+                    if (
+                        timestamp.tzinfo is None
+                        or timestamp.utcoffset() is None
+                        or timestamp.astimezone(timezone.utc) > target
+                        or target - timestamp.astimezone(timezone.utc) > MAX_QUOTE_AGE
+                    ):
+                        stale_quote = label
+                        break
+                if stale_quote is not None:
+                    logger.warning("Skipping signal %s: stale %s quote", signal["id"], stale_quote)
+                    continue
                 try:
-                    start_price = float(start_price)
-                    end_price = float(end_price)
+                    start_price = float(start_quote.price)
+                    end_price = float(end_quote.price)
                 except (TypeError, ValueError):
                     logger.warning("Skipping signal %s: price is not numeric", signal["id"])
                     continue

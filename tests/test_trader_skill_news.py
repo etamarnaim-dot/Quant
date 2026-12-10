@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from src.news import fetch_news_events, ingest_news_articles
-from src.news_sources import PublicFeedNewsSource, build_default_news_sources, parse_sec_atom, parse_yahoo_rss
+from src.news_sources import FeedRegistry, NewsSource, PublicFeedNewsSource, build_default_news_sources, parse_sec_atom, parse_yahoo_rss
 
 
 YAHOO_RSS = b"""<?xml version='1.0'?>
@@ -166,18 +166,24 @@ def test_default_registry_registers_public_feed_for_symbols(monkeypatch):
     assert any(isinstance(source, PublicFeedNewsSource) for source in registry._sources)
 
 
-def test_sec_user_agent_rejects_env_example_placeholder():
-    example_path = Path(__file__).resolve().parents[1] / ".env.example"
-    example_line = next(line for line in example_path.read_text(encoding="utf-8").splitlines() if line.startswith("SEC_USER_AGENT="))
-    placeholder = example_line.partition("=")[2]
+def test_feed_registry_reports_and_logs_source_failure(caplog):
+    class FailingSource(NewsSource):
+        def fetch_articles(self):
+            raise TimeoutError("source unavailable")
 
-    source = PublicFeedNewsSource(["ACME"], sec_user_agent=placeholder)
+    registry = FeedRegistry([FailingSource()])
 
-    assert source.sec_user_agent is None
+    assert registry.fetch_articles() == []
+    assert registry.source_errors == {"FailingSource": 1}
+    assert "FailingSource" in caplog.text
+    assert "TimeoutError" in caplog.text
 
 
-def test_sec_user_agent_rejects_example_domains_and_placeholder_name():
+def test_sec_user_agent_requires_real_email_and_rejects_placeholders():
     invalid_values = (
+        "Quant Research",
+        "hello",
+        "Quant Research analyst@your-real-domain.com",
         "Research App user@example.com",
         "Research App user@example.org",
         "Research App user@example.net",
@@ -188,3 +194,12 @@ def test_sec_user_agent_rejects_example_domains_and_placeholder_name():
         PublicFeedNewsSource(["ACME"], sec_user_agent=value).sec_user_agent is None
         for value in invalid_values
     )
+
+
+def test_sec_user_agent_accepts_research_org_contact():
+    source = PublicFeedNewsSource(
+        ["ACME"],
+        sec_user_agent="Research App user@research.org",
+    )
+
+    assert source.sec_user_agent == "Research App user@research.org"

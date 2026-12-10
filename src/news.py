@@ -10,6 +10,12 @@ from .db import DatabasePath, create_tables, fetch_news_events, insert_news_even
 from .news_sources import build_default_news_sources
 
 
+class NewsFetchResult(list[dict[str, object]]):
+    def __init__(self, items: Iterable[dict[str, object]], source_errors: dict[str, int]) -> None:
+        super().__init__(items)
+        self.source_errors = source_errors
+
+
 def _normalize_datetime(value: str | None) -> str:
     if value is None or not value.strip():
         return datetime.now(timezone.utc).isoformat()
@@ -236,4 +242,5 @@ def fetch_live_news(db_path: DatabasePath, *, symbols: Iterable[str] | None = No
     articles = registry.fetch_articles()
     if limit is not None:
         articles = articles[:limit]
-    return ingest_news_articles(db_path, articles)
+    ingested = ingest_news_articles(db_path, articles)
+    return NewsFetchResult(ingested, dict(registry.source_errors))

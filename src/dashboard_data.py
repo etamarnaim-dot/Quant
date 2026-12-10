@@ -9,6 +9,7 @@ from typing import Iterator
 import pandas as pd
 
 from .report import summarize_confidence_outcomes
+from .leaderboard import LEADERBOARD_COLUMNS, strategy_leaderboard
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +44,7 @@ STRATEGY_RANKING_COLUMNS = [
     "sell_count",
     "hold_count",
     "average_confidence",
+    "n_resolved",
     "average_return",
     "win_rate",
 ]
@@ -161,25 +163,11 @@ def latest_daily_report(db_path: str | Path = DEFAULT_DB_PATH) -> pd.DataFrame:
 
 
 def strategy_rankings(db_path: str | Path = DEFAULT_DB_PATH) -> pd.DataFrame:
-    return _query_frame(
-        db_path,
-        """
-        SELECT
-            s.model_name,
-            COUNT(*) AS signal_count,
-            SUM(CASE WHEN s.signal = 'BUY' THEN 1 ELSE 0 END) AS buy_count,
-            SUM(CASE WHEN s.signal = 'SELL' THEN 1 ELSE 0 END) AS sell_count,
-            SUM(CASE WHEN s.signal = 'HOLD' THEN 1 ELSE 0 END) AS hold_count,
-            AVG(s.confidence) AS average_confidence,
-            AVG(CASE WHEN o.return_pct IS NULL THEN NULL ELSE o.return_pct END) AS average_return,
-            AVG(CASE WHEN o.return_pct IS NOT NULL AND o.return_pct > 0 THEN 1.0 ELSE 0.0 END) AS win_rate
-        FROM signals AS s
-        LEFT JOIN outcomes AS o ON o.signal_id = s.id
-        GROUP BY s.model_name
-        ORDER BY signal_count DESC, average_confidence DESC
-        """,
-        STRATEGY_RANKING_COLUMNS,
-    )
+    rows = strategy_leaderboard(db_path)
+    frame = pd.DataFrame(rows, columns=LEADERBOARD_COLUMNS)
+    for column in ("average_return", "win_rate"):
+        frame[column] = pd.Series([row[column] for row in rows], dtype="object")
+    return frame
 
 
 def health(
