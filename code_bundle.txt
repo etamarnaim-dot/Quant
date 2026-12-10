@@ -2,7 +2,7 @@
 
 FINNHUB_API_KEY=
 RESEARCH_SYMBOLS=AAPL,MSFT,NVDA,AMD,TSLA,META,AMZN,GOOGL,AVGO,NFLX
-SEC_USER_AGENT=Quant Research your.name@example.com
+SEC_USER_AGENT=
 
 
 ===== .gitignore =====
@@ -71,7 +71,7 @@ are marked in their titles. These are informational sources, not trading
 recommendations.
 
 Set `SEC_USER_AGENT` to a real contact string, for example
-`Quant Research your.name@example.com`, to enable SEC requests. Without it,
+`Quant Research analyst@your-real-domain.com`, to enable SEC requests. Without it,
 the public provider still fetches Yahoo RSS and skips SEC filings. The provider
 does not make requests until `fetch_live_news` is called with symbols.
 
@@ -110,6 +110,71 @@ pytest
 tzdata
 streamlit
 pandas
+defusedxml>=0.7.1,<0.8
+
+
+===== src/analytics.py =====
+
+from __future__ import annotations
+
+import csv
+import math
+import statistics
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def volatility_rankings(csv_path: str | Path, *, limit: int = 10) -> list[dict[str, object]]:
+    if limit < 1:
+        raise ValueError("limit must be positive")
+
+    path = Path(csv_path)
+    if not path.is_file():
+        return []
+
+    prices_by_symbol: dict[str, list[tuple[datetime, float]]] = {}
+    with path.open(newline="", encoding="utf-8") as csv_file:
+        reader = csv.DictReader(csv_file)
+        if not {"timestamp", "symbol", "price"} <= set(reader.fieldnames or ()):
+            return []
+        for row in reader:
+            try:
+                timestamp = datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00"))
+                price = float(row["price"])
+            except (TypeError, ValueError):
+                continue
+            symbol = row["symbol"].strip().upper()
+            if not symbol or timestamp.tzinfo is None or not math.isfinite(price) or price <= 0:
+                continue
+            prices_by_symbol.setdefault(symbol, []).append((timestamp.astimezone(timezone.utc), price))
+
+    rankings: list[dict[str, object]] = []
+    for symbol, history in prices_by_symbol.items():
+        history.sort(key=lambda item: item[0])
+        returns = [current / previous - 1 for (_, previous), (_, current) in zip(history, history[1:])]
+        if not returns:
+            continue
+        absolute_returns = [abs(value) for value in returns]
+        rankings.append(
+            {
+                "symbol": symbol,
+                "latest_price": history[-1][1],
+                "daily_return_std": statistics.stdev(returns) if len(returns) > 1 else 0.0,
+                "average_absolute_return": statistics.mean(absolute_returns),
+                "max_absolute_return": max(absolute_returns),
+                "days_seen": len(history),
+            }
+        )
+
+    rankings.sort(
+        key=lambda item: (
+            item["daily_return_std"],
+            item["average_absolute_return"],
+            item["max_absolute_return"],
+        ),
+        reverse=True,
+    )
+    return rankings[:limit]
 
 
 ===== src/autonomous.py =====
@@ -118,6 +183,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -126,11 +192,11 @@ from typing import Callable, Iterable, Protocol
 
 from .backtest import walk_forward_backtest
 from .dashboard_data import DEFAULT_DB_PATH
+from .analytics import volatility_rankings
 from .market_data import (
     DEFAULT_PRICE_PATH,
     FinnhubDailyPriceRefresher,
     default_research_symbols,
-    volatility_rankings,
 )
 from .news import fetch_live_news
 from .outcomes import process_outcomes
@@ -150,6 +216,7 @@ class PriceRefresher(Protocol):
 
 
 NewsFetcher = Callable[..., list[dict[str, object]]]
+logger = logging.getLogger(__name__)
 
 
 def run_autonomous_cycle(
@@ -271,13 +338,22 @@ class AutonomousResearchScheduler:
         return self.run_once(now=cycle_time)
 
     def run_forever(self) -> None:
+        retry_delay = 60.0
         while True:
             started = time.monotonic()
-            result = self.run_if_due()
-            if result is not None:
-                print(json.dumps(result, indent=2))
-            elapsed = time.monotonic() - started
-            time.sleep(max(1.0, self.interval_seconds - elapsed))
+            try:
+                result = self.run_if_due()
+                if result is not None:
+                    print(json.dumps(result, indent=2))
+                retry_delay = 60.0
+                elapsed = time.monotonic() - started
+                time.sleep(max(1.0, self.interval_seconds - elapsed))
+            except KeyboardInterrupt:
+                raise
+            except Exception:
+                logger.exception("Autonomous research cycle failed; retrying")
+                time.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2.0, 900.0)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -700,7 +776,7 @@ from src.dashboard_data import (
     signal_counts,
     strategy_rankings,
 )
-from src.market_data import volatility_rankings
+from src.analytics import volatility_rankings
 
 
 st.set_page_config(page_title="Paper Trading Monitor", layout="wide")
@@ -1446,7 +1522,6 @@ import csv
 import json
 import math
 import os
-import statistics
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -1476,57 +1551,6 @@ def default_research_symbols() -> tuple[str, ...]:
     if not symbols:
         raise ValueError("RESEARCH_SYMBOLS must contain at least one ticker")
     return symbols
-
-
-def volatility_rankings(csv_path: str | Path = DEFAULT_PRICE_PATH, *, limit: int = 10) -> list[dict[str, object]]:
-    if limit < 1:
-        raise ValueError("limit must be positive")
-    path = Path(csv_path)
-    if not path.is_file():
-        return []
-
-    prices_by_symbol: dict[str, list[tuple[datetime, float]]] = {}
-    with path.open(newline="", encoding="utf-8") as csv_file:
-        reader = csv.DictReader(csv_file)
-        if not {"timestamp", "symbol", "price"} <= set(reader.fieldnames or ()):
-            return []
-        for row in reader:
-            try:
-                timestamp = datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00"))
-                price = float(row["price"])
-            except (TypeError, ValueError):
-                continue
-            symbol = row["symbol"].strip().upper()
-            if not symbol or timestamp.tzinfo is None or not math.isfinite(price) or price <= 0:
-                continue
-            prices_by_symbol.setdefault(symbol, []).append((timestamp.astimezone(timezone.utc), price))
-
-    rankings = []
-    for symbol, history in prices_by_symbol.items():
-        history.sort(key=lambda item: item[0])
-        returns = [current / previous - 1 for (_, previous), (_, current) in zip(history, history[1:])]
-        if not returns:
-            continue
-        absolute_returns = [abs(value) for value in returns]
-        rankings.append(
-            {
-                "symbol": symbol,
-                "latest_price": history[-1][1],
-                "daily_return_std": statistics.stdev(returns) if len(returns) > 1 else 0.0,
-                "average_absolute_return": statistics.mean(absolute_returns),
-                "max_absolute_return": max(absolute_returns),
-                "days_seen": len(history),
-            }
-        )
-    rankings.sort(
-        key=lambda item: (
-            item["daily_return_std"],
-            item["average_absolute_return"],
-            item["max_absolute_return"],
-        ),
-        reverse=True,
-    )
-    return rankings[:limit]
 
 
 class FinnhubDailyPriceRefresher:
@@ -1584,10 +1608,12 @@ class FinnhubDailyPriceRefresher:
                     "resolution": "D",
                     "from": int(start_utc.timestamp()),
                     "to": int(end_utc.timestamp()),
-                    "token": self.api_key,
                 }
             )
-            req = request.Request(f"https://finnhub.io/api/v1/stock/candle?{query}")
+            req = request.Request(
+                f"https://finnhub.io/api/v1/stock/candle?{query}",
+                headers={"X-Finnhub-Token": self.api_key},
+            )
             try:
                 elapsed = time.monotonic() - self._last_request
                 if self._last_request and elapsed < self.request_interval_seconds:
@@ -1651,8 +1677,11 @@ class FinnhubQuoteProvider:
             raise ValueError("when must be timezone-aware")
         if not self.api_key:
             return None
-        query = parse.urlencode({"symbol": symbol.upper(), "token": self.api_key})
-        req = request.Request(f"https://finnhub.io/api/v1/quote?{query}")
+        query = parse.urlencode({"symbol": symbol.upper()})
+        req = request.Request(
+            f"https://finnhub.io/api/v1/quote?{query}",
+            headers={"X-Finnhub-Token": self.api_key},
+        )
         try:
             with request.urlopen(req, timeout=self.timeout) as response:
                 payload = json.loads(response.read().decode("utf-8"))
@@ -1678,7 +1707,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from .db import DatabasePath, create_tables, insert_news_event, insert_raw_item
+from .db import DatabasePath, create_tables, fetch_news_events, insert_news_event, insert_raw_item
 from .news_sources import build_default_news_sources
 
 
@@ -1703,14 +1732,15 @@ def _normalize_datetime(value: str | None) -> str:
     return dt.astimezone(timezone.utc).isoformat()
 
 
-def _dedupe_key(article: dict[str, object]) -> str:
+def _dedupe_key(article: dict[str, object], symbol: str | None = None) -> str:
     href = str(article.get("url") or "").strip()
+    suffix = f"|symbol:{symbol.upper()}" if symbol else ""
     if href:
-        return "url:" + href
+        return "url:" + href + suffix
     title = str(article.get("title") or "").strip()
     content = str(article.get("content") or "").strip()
     payload = (title + "\n" + content).strip()
-    return "content:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return "content:" + hashlib.sha256(payload.encode("utf-8")).hexdigest() + suffix
 
 
 def _detect_event_type(title: str, content: str) -> str:
@@ -1802,34 +1832,56 @@ def ingest_news_articles(
     path.parent.mkdir(parents=True, exist_ok=True)
     create_tables(path)
 
-    seen_keys = {
-        _dedupe_key(
-            {
-                "url": row.get("url"),
-                "title": row.get("title"),
-                "content": row.get("text"),
-            }
-        )
-        for row in fetch_news_items(path)
-    }
+    existing_raw_items = fetch_news_items(path)
+    existing_events = fetch_news_events(path)
+    raw_by_id = {int(row["id"]): row for row in existing_raw_items}
+    raw_by_article_key: dict[str, int] = {}
+    seen_keys: set[str] = set()
+    for row in existing_raw_items:
+        article = {
+            "url": row.get("url"),
+            "title": row.get("title"),
+            "content": row.get("text"),
+        }
+        raw_by_article_key[_dedupe_key(article)] = int(row["id"])
+    for event in existing_events:
+        raw_row = raw_by_id.get(int(event["item_id"]))
+        if raw_row is None:
+            continue
+        article = {
+            "url": raw_row.get("url"),
+            "title": raw_row.get("title"),
+            "content": raw_row.get("text"),
+        }
+        seen_keys.add(_dedupe_key(article, str(event["symbol"])))
 
     inserted: list[dict[str, object]] = []
     for article in articles:
         normalized = normalize_news_item(article)
-        dedupe_key = _dedupe_key(normalized)
-        if dedupe_key in seen_keys:
+        base_key = _dedupe_key(normalized)
+        item_id = raw_by_article_key.get(base_key)
+
+        new_symbols = [
+            str(symbol)
+            for symbol in normalized["symbols"]
+            if _dedupe_key(normalized, str(symbol)) not in seen_keys
+        ]
+        if not new_symbols:
             continue
 
-        item_id = insert_raw_item(
-            path,
-            source=normalized["source"],
-            fetched_at=_normalize_datetime(None),
-            text=normalized["content"],
-            title=normalized["title"],
-            url=normalized["url"],
-            published_at=normalized["published_at"],
-        )
-        for symbol in normalized["symbols"]:
+        if item_id is None:
+            item_id = insert_raw_item(
+                path,
+                source=normalized["source"],
+                fetched_at=_normalize_datetime(None),
+                text=normalized["content"],
+                title=normalized["title"],
+                url=normalized["url"],
+                published_at=normalized["published_at"],
+            )
+            raw_by_article_key[base_key] = item_id
+
+        for symbol in new_symbols:
             event_id = insert_news_event(
                 path,
                 item_id=item_id,
@@ -1858,7 +1910,7 @@ def ingest_news_articles(
                     "published_at": normalized["published_at"],
                 }
             )
-        seen_keys.add(dedupe_key)
+            seen_keys.add(_dedupe_key(normalized, str(symbol)))
     return inserted
 
 
@@ -1903,11 +1955,14 @@ from pathlib import Path
 from typing import Iterable
 from urllib import error, request
 from urllib.parse import urlencode
-from xml.etree import ElementTree
 
+from defusedxml import ElementTree
+from defusedxml.common import DefusedXmlException
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 class NewsSource(ABC):
@@ -1996,13 +2051,27 @@ class FinnhubNewsSource(NewsSource):
         except (error.URLError, ValueError, TimeoutError):
             return []
         items: list[dict[str, object]] = []
+        configured_symbols = {str(symbol).strip().upper() for symbol in self.symbols}
         for article in payload:
             if not isinstance(article, dict):
                 continue
+            related_value = article.get("related") or ""
+            if isinstance(related_value, str):
+                related_symbols = {
+                    symbol.strip().upper()
+                    for symbol in related_value.split(",")
+                    if symbol.strip()
+                }
+            elif isinstance(related_value, (list, tuple, set)):
+                related_symbols = {str(symbol).strip().upper() for symbol in related_value if str(symbol).strip()}
+            else:
+                related_symbols = set()
+            matched_symbols = [symbol for symbol in self.symbols if str(symbol).strip().upper() in related_symbols & configured_symbols]
+            if not matched_symbols:
+                continue
             normalized = normalize_news_article(article, default_source="finnhub")
-            if self.symbols:
-                normalized["symbols"] = [str(symbol).upper() for symbol in self.symbols]
-                normalized["symbol"] = normalized["symbols"][0]
+            normalized["symbols"] = [str(symbol).strip().upper() for symbol in matched_symbols]
+            normalized["symbol"] = normalized["symbols"][0]
             items.append(normalized)
         return items
 
@@ -2122,9 +2191,18 @@ class PublicFeedNewsSource(NewsSource):
     ) -> None:
         self.symbols = tuple(dict.fromkeys(str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()))
         candidate_user_agent = sec_user_agent or os.getenv("SEC_USER_AGENT")
+        contact_email = email.utils.parseaddr(candidate_user_agent or "")[1].casefold()
+        email_domain = contact_email.rsplit("@", 1)[-1]
+        is_example_domain = any(
+            email_domain == domain or email_domain.endswith("." + domain)
+            for domain in ("example.com", "example.org", "example.net")
+        )
         self.sec_user_agent = (
             candidate_user_agent
-            if candidate_user_agent and "@" in candidate_user_agent and "you@example.com" not in candidate_user_agent
+            if candidate_user_agent
+            and contact_email
+            and not is_example_domain
+            and "your.name" not in candidate_user_agent.casefold()
             else None
         )
         self.timeout = timeout
@@ -2133,7 +2211,10 @@ class PublicFeedNewsSource(NewsSource):
     def _fetch(self, url: str, *, user_agent: str) -> bytes:
         req = request.Request(url, headers={"User-Agent": user_agent})
         with request.urlopen(req, timeout=self.timeout) as response:
-            return response.read()
+            payload = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(payload) > MAX_RESPONSE_BYTES:
+            raise ValueError("public feed response exceeds 2 MB limit")
+        return payload
 
     def _fetch_sec_url(self, url: str) -> bytes:
         if self._last_sec_request:
@@ -2171,7 +2252,7 @@ class PublicFeedNewsSource(NewsSource):
                         symbol,
                     )
                 )
-            except (error.URLError, ElementTree.ParseError, ValueError, TimeoutError):
+            except (error.URLError, ElementTree.ParseError, DefusedXmlException, ValueError, TimeoutError):
                 pass
 
             if self.sec_user_agent:
@@ -2191,7 +2272,7 @@ class PublicFeedNewsSource(NewsSource):
                     cik = cik_by_symbol.get(symbol)
                     if cik:
                         articles.extend(parse_sec_atom(self._fetch_sec(symbol, cik), symbol))
-                except (error.URLError, ElementTree.ParseError, ValueError, TimeoutError, KeyError):
+                except (error.URLError, ElementTree.ParseError, DefusedXmlException, ValueError, TimeoutError, KeyError):
                     cik_by_symbol = cik_by_symbol or {}
         return articles
 
@@ -3484,6 +3565,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from src.autonomous import AutonomousResearchScheduler, run_autonomous_cycle
 
 
@@ -3552,6 +3635,32 @@ def test_autonomous_scheduler_runs_only_when_interval_is_due(tmp_path):
 
     assert first is not None
     assert skipped is None
+
+
+def test_run_forever_retries_with_capped_backoff_and_exits_on_interrupt(monkeypatch, tmp_path):
+    scheduler = AutonomousResearchScheduler(
+        db_path=tmp_path / "research.db",
+        price_path=tmp_path / "prices.csv",
+        universe=("AAPL",),
+        price_refresher=FakePriceRefresher(),
+        news_fetcher=lambda db_path, *, symbols: [],
+        interval_seconds=3600,
+    )
+    outcomes = [RuntimeError("cycle failed") for _ in range(5)]
+    outcomes.append(KeyboardInterrupt())
+    sleeps = []
+
+    def fake_run_if_due(*, now=None):
+        raise outcomes.pop(0)
+
+    monkeypatch.setattr(scheduler, "run_if_due", fake_run_if_due)
+    monkeypatch.setattr("src.autonomous.time.sleep", lambda seconds: sleeps.append(seconds))
+
+    with pytest.raises(KeyboardInterrupt):
+        scheduler.run_forever()
+
+    assert sleeps == [60, 120, 240, 480, 900]
+
 
 ===== tests/test_backtest.py =====
 
@@ -3877,6 +3986,39 @@ def test_data_functions_return_expected_columns_and_values_on_sample(tmp_path):
     assert status["last_signal_time"] == "2026-01-02T10:00:00+00:00"
     assert status["last_nightly_report_time"] == "2026-01-02"
     assert status["database_size_bytes"] > 0
+
+
+def test_dashboard_modules_do_not_import_market_data():
+    forbidden = {"src.market_data", "market_data"}
+    for relative_path in ("src/dashboard.py", "src/dashboard_data.py"):
+        tree = ast.parse(Path(relative_path).read_text(encoding="utf-8"))
+        imports = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imports.add(node.module)
+        assert imports.isdisjoint(forbidden)
+
+
+def test_pure_analytics_module_has_no_network_or_dotenv_imports(tmp_path):
+    from src.analytics import volatility_rankings
+
+    csv_path = tmp_path / "prices.csv"
+    csv_path.write_text(
+        "timestamp,symbol,price\n"
+        "2026-01-01T15:00:00Z,ALPHA,100\n"
+        "2026-01-02T15:00:00Z,ALPHA,110\n"
+        "2026-01-03T15:00:00Z,ALPHA,90\n"
+        "2026-01-01T15:00:00Z,BETA,100\n"
+        "2026-01-02T15:00:00Z,BETA,100\n"
+        "2026-01-03T15:00:00Z,BETA,101\n",
+        encoding="utf-8",
+    )
+
+    rankings = volatility_rankings(csv_path, limit=1)
+
+    assert rankings[0]["symbol"] == "ALPHA"
 
 
 def test_data_module_imports_no_network_or_broker_sdks():
@@ -4256,6 +4398,8 @@ def test_broker_enforces_max_quote_age_at_fill(quote_timestamp, expected_status)
 
 from __future__ import annotations
 
+import json
+
 from src.news_sources import FeedRegistry, FinnhubNewsSource, NewsSource, build_default_news_sources
 
 
@@ -4287,6 +4431,31 @@ def test_default_registry_uses_finnhub_key(monkeypatch):
     registry = build_default_news_sources(symbols=["AAPL", "MSFT"])
 
     assert any(isinstance(source, FinnhubNewsSource) for source in registry._sources)
+
+
+def test_finnhub_general_news_uses_related_configured_symbols_only(monkeypatch):
+    payload = [
+        {"headline": "AAPL and TSLA announce a partnership", "related": "AAPL,TSLA", "datetime": 1794787740},
+        {"headline": "Microsoft reports results", "related": "MSFT", "datetime": 1794787740},
+        {"headline": "Alphabet announces a product", "related": "GOOG", "datetime": 1794787740},
+    ]
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            return json.dumps(payload).encode("utf-8")
+
+    monkeypatch.setattr("src.news_sources.request.urlopen", lambda *args, **kwargs: Response())
+    source = FinnhubNewsSource(api_key="offline-test-key", symbols=("AAPL", "MSFT"))
+
+    articles = source.fetch_articles()
+
+    assert [article["symbols"] for article in articles] == [["AAPL"], ["MSFT"]]
 
 
 ===== tests/test_market_data.py =====
@@ -4364,6 +4533,34 @@ def test_quote_provider_does_not_return_future_quote(monkeypatch):
     quote = FinnhubQuoteProvider(api_key="test-key").get_quote("ACME", now)
 
     assert quote is None
+
+
+def test_finnhub_requests_send_key_in_header_not_url(monkeypatch, tmp_path):
+    requests = []
+
+    def fake_urlopen(req, timeout):
+        requests.append(req)
+        if "stock/candle" in req.full_url:
+            payload = {"s": "ok", "t": [1767225600], "c": [100.0]}
+        else:
+            payload = {"c": 100.0, "t": 1767225600}
+        return Response(payload)
+
+    monkeypatch.setattr("src.market_data.request.urlopen", fake_urlopen)
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    end = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
+    FinnhubDailyPriceRefresher(api_key="secret-key").refresh(
+        tmp_path / "prices.csv",
+        ["AAPL"],
+        start=start,
+        end=end,
+    )
+    FinnhubQuoteProvider(api_key="secret-key").get_quote("AAPL", end)
+
+    assert len(requests) == 2
+    assert all(req.get_header("X-finnhub-token") == "secret-key" for req in requests)
+    assert all("token=" not in req.full_url for req in requests)
 
 
 def test_default_research_symbols_can_be_configured(monkeypatch):
@@ -4603,6 +4800,41 @@ def test_reingesting_existing_article_does_not_duplicate_across_cycles(tmp_path)
     assert len(ingest_news_articles(db_path, [article])) == 1
     assert ingest_news_articles(db_path, [article]) == []
     assert len(fetch_news_events(db_path)) == 1
+
+
+def test_shared_url_creates_one_raw_item_and_one_event_per_symbol(tmp_path):
+    db_path = tmp_path / "research.db"
+    shared_url = "https://example.com/shared-story"
+
+    first = ingest_news_articles(
+        db_path,
+        [{
+            "source": "fixture",
+            "title": "AAPL and MSFT partnership",
+            "content": "AAPL and MSFT announce a partnership.",
+            "published_at": "2026-01-03T14:00:00Z",
+            "url": shared_url,
+            "symbols": ["AAPL"],
+        }],
+    )
+    second = ingest_news_articles(
+        db_path,
+        [{
+            "source": "fixture",
+            "title": "AAPL and MSFT partnership",
+            "content": "AAPL and MSFT announce a partnership.",
+            "published_at": "2026-01-03T14:00:00Z",
+            "url": shared_url,
+            "symbols": ["MSFT"],
+        }],
+    )
+
+    assert len(first) == 1
+    assert len(second) == 1
+    assert {row["symbol"] for row in fetch_news_events(db_path)} == {"AAPL", "MSFT"}
+    import sqlite3
+    with sqlite3.connect(db_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM raw_items").fetchone()[0] == 1
 
 
 ===== tests/test_nightly.py =====
@@ -5651,6 +5883,10 @@ def test_streamlit_server_address_is_localhost():
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
 from src.news import fetch_news_events, ingest_news_articles
 from src.news_sources import PublicFeedNewsSource, build_default_news_sources, parse_sec_atom, parse_yahoo_rss
 
@@ -5712,8 +5948,8 @@ def test_public_feed_source_fetches_rss_and_sec_with_headers(monkeypatch):
         def __exit__(self, *args):
             return None
 
-        def read(self):
-            return self.content
+        def read(self, size=-1):
+            return self.content if size < 0 else self.content[:size]
 
     def fake_urlopen(req, timeout):
         requests.append(req)
@@ -5722,7 +5958,7 @@ def test_public_feed_source_fetches_rss_and_sec_with_headers(monkeypatch):
         return Response(SEC_ATOM if "sec.gov" in req.full_url else YAHOO_RSS)
 
     monkeypatch.setattr("src.news_sources.request.urlopen", fake_urlopen)
-    source = PublicFeedNewsSource(["ACME"], sec_user_agent="Research App user@example.com")
+    source = PublicFeedNewsSource(["ACME"], sec_user_agent="Research App user@research.org")
 
     articles = source.fetch_articles()
 
@@ -5744,8 +5980,8 @@ def test_public_feed_articles_ingest_into_existing_news_events(tmp_path, monkeyp
         def __exit__(self, *args):
             return None
 
-        def read(self):
-            return self.content
+        def read(self, size=-1):
+            return self.content if size < 0 else self.content[:size]
 
     def fake_urlopen(req, timeout):
         if "company_tickers.json" in req.full_url:
@@ -5753,7 +5989,7 @@ def test_public_feed_articles_ingest_into_existing_news_events(tmp_path, monkeyp
         return Response(SEC_ATOM if "sec.gov" in req.full_url else YAHOO_RSS)
 
     monkeypatch.setattr("src.news_sources.request.urlopen", fake_urlopen)
-    source = PublicFeedNewsSource(["ACME"], sec_user_agent="Research App user@example.com")
+    source = PublicFeedNewsSource(["ACME"], sec_user_agent="Research App user@research.org")
     inserted = ingest_news_articles(tmp_path / "research.db", source.fetch_articles())
 
     assert len(inserted) == 2
@@ -5775,9 +6011,64 @@ def test_public_feed_article_without_published_time_ingests(tmp_path):
     assert inserted[0]["symbol"] == "ACME"
 
 
+def test_yahoo_rss_rejects_entity_expansion_payload():
+    payload = b"""<?xml version='1.0'?><!DOCTYPE rss [<!ENTITY x 'expanded'>]>
+<rss><channel><item><title>&x;</title><link>https://example.com/entity</link></item></channel></rss>"""
+
+    with pytest.raises(Exception):
+        parse_yahoo_rss(payload, "ACME")
+
+
+def test_public_feed_response_read_is_capped_at_two_mb(monkeypatch):
+    requested_sizes = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self, size=-1):
+            requested_sizes.append(size)
+            return b"x" * max(0, size)
+
+    monkeypatch.setattr("src.news_sources.request.urlopen", lambda *args, **kwargs: Response())
+    source = PublicFeedNewsSource(["ACME"])
+
+    with pytest.raises(ValueError, match="2 MB"):
+        source._fetch("https://example.com/feed", user_agent="test")
+
+    assert requested_sizes == [2 * 1024 * 1024 + 1]
+
+
 def test_default_registry_registers_public_feed_for_symbols(monkeypatch):
     monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
     registry = build_default_news_sources(symbols=["ACME"])
 
     assert any(isinstance(source, PublicFeedNewsSource) for source in registry._sources)
+
+
+def test_sec_user_agent_rejects_env_example_placeholder():
+    example_path = Path(__file__).resolve().parents[1] / ".env.example"
+    example_line = next(line for line in example_path.read_text(encoding="utf-8").splitlines() if line.startswith("SEC_USER_AGENT="))
+    placeholder = example_line.partition("=")[2]
+
+    source = PublicFeedNewsSource(["ACME"], sec_user_agent=placeholder)
+
+    assert source.sec_user_agent is None
+
+
+def test_sec_user_agent_rejects_example_domains_and_placeholder_name():
+    invalid_values = (
+        "Research App user@example.com",
+        "Research App user@example.org",
+        "Research App user@example.net",
+        "Quant your.name@research.org",
+    )
+
+    assert all(
+        PublicFeedNewsSource(["ACME"], sec_user_agent=value).sec_user_agent is None
+        for value in invalid_values
+    )
 

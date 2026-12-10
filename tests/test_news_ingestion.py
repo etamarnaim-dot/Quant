@@ -90,3 +90,38 @@ def test_reingesting_existing_article_does_not_duplicate_across_cycles(tmp_path)
     assert len(ingest_news_articles(db_path, [article])) == 1
     assert ingest_news_articles(db_path, [article]) == []
     assert len(fetch_news_events(db_path)) == 1
+
+
+def test_shared_url_creates_one_raw_item_and_one_event_per_symbol(tmp_path):
+    db_path = tmp_path / "research.db"
+    shared_url = "https://example.com/shared-story"
+
+    first = ingest_news_articles(
+        db_path,
+        [{
+            "source": "fixture",
+            "title": "AAPL and MSFT partnership",
+            "content": "AAPL and MSFT announce a partnership.",
+            "published_at": "2026-01-03T14:00:00Z",
+            "url": shared_url,
+            "symbols": ["AAPL"],
+        }],
+    )
+    second = ingest_news_articles(
+        db_path,
+        [{
+            "source": "fixture",
+            "title": "AAPL and MSFT partnership",
+            "content": "AAPL and MSFT announce a partnership.",
+            "published_at": "2026-01-03T14:00:00Z",
+            "url": shared_url,
+            "symbols": ["MSFT"],
+        }],
+    )
+
+    assert len(first) == 1
+    assert len(second) == 1
+    assert {row["symbol"] for row in fetch_news_events(db_path)} == {"AAPL", "MSFT"}
+    import sqlite3
+    with sqlite3.connect(db_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM raw_items").fetchone()[0] == 1

@@ -11,11 +11,14 @@ from pathlib import Path
 from typing import Iterable
 from urllib import error, request
 from urllib.parse import urlencode
-from xml.etree import ElementTree
 
+from defusedxml import ElementTree
+from defusedxml.common import DefusedXmlException
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 class NewsSource(ABC):
@@ -264,7 +267,10 @@ class PublicFeedNewsSource(NewsSource):
     def _fetch(self, url: str, *, user_agent: str) -> bytes:
         req = request.Request(url, headers={"User-Agent": user_agent})
         with request.urlopen(req, timeout=self.timeout) as response:
-            return response.read()
+            payload = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(payload) > MAX_RESPONSE_BYTES:
+            raise ValueError("public feed response exceeds 2 MB limit")
+        return payload
 
     def _fetch_sec_url(self, url: str) -> bytes:
         if self._last_sec_request:
@@ -302,7 +308,7 @@ class PublicFeedNewsSource(NewsSource):
                         symbol,
                     )
                 )
-            except (error.URLError, ElementTree.ParseError, ValueError, TimeoutError):
+            except (error.URLError, ElementTree.ParseError, DefusedXmlException, ValueError, TimeoutError):
                 pass
 
             if self.sec_user_agent:
@@ -322,7 +328,7 @@ class PublicFeedNewsSource(NewsSource):
                     cik = cik_by_symbol.get(symbol)
                     if cik:
                         articles.extend(parse_sec_atom(self._fetch_sec(symbol, cik), symbol))
-                except (error.URLError, ElementTree.ParseError, ValueError, TimeoutError, KeyError):
+                except (error.URLError, ElementTree.ParseError, DefusedXmlException, ValueError, TimeoutError, KeyError):
                     cik_by_symbol = cik_by_symbol or {}
         return articles
 

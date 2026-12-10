@@ -4,3 +4,4 @@ pytest
 tzdata
 streamlit
 pandas
+defusedxml>=0.7.1,<0.8

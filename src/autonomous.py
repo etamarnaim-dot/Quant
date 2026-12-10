@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -10,11 +11,11 @@ from typing import Callable, Iterable, Protocol
 
 from .backtest import walk_forward_backtest
 from .dashboard_data import DEFAULT_DB_PATH
+from .analytics import volatility_rankings
 from .market_data import (
     DEFAULT_PRICE_PATH,
     FinnhubDailyPriceRefresher,
     default_research_symbols,
-    volatility_rankings,
 )
 from .news import fetch_live_news
 from .outcomes import process_outcomes
@@ -34,6 +35,7 @@ class PriceRefresher(Protocol):
 
 
 NewsFetcher = Callable[..., list[dict[str, object]]]
+logger = logging.getLogger(__name__)
 
 
 def run_autonomous_cycle(
@@ -155,13 +157,22 @@ class AutonomousResearchScheduler:
         return self.run_once(now=cycle_time)
 
     def run_forever(self) -> None:
+        retry_delay = 60.0
         while True:
             started = time.monotonic()
-            result = self.run_if_due()
-            if result is not None:
-                print(json.dumps(result, indent=2))
-            elapsed = time.monotonic() - started
-            time.sleep(max(1.0, self.interval_seconds - elapsed))
+            try:
+                result = self.run_if_due()
+                if result is not None:
+                    print(json.dumps(result, indent=2))
+                retry_delay = 60.0
+                elapsed = time.monotonic() - started
+                time.sleep(max(1.0, self.interval_seconds - elapsed))
+            except KeyboardInterrupt:
+                raise
+            except Exception:
+                logger.exception("Autonomous research cycle failed; retrying")
+                time.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2.0, 900.0)
 
 
 def main(argv: list[str] | None = None) -> int:

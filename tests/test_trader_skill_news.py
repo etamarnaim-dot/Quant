@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from src.news import fetch_news_events, ingest_news_articles
 from src.news_sources import PublicFeedNewsSource, build_default_news_sources, parse_sec_atom, parse_yahoo_rss
 
@@ -63,8 +65,8 @@ def test_public_feed_source_fetches_rss_and_sec_with_headers(monkeypatch):
         def __exit__(self, *args):
             return None
 
-        def read(self):
-            return self.content
+        def read(self, size=-1):
+            return self.content if size < 0 else self.content[:size]
 
     def fake_urlopen(req, timeout):
         requests.append(req)
@@ -73,7 +75,7 @@ def test_public_feed_source_fetches_rss_and_sec_with_headers(monkeypatch):
         return Response(SEC_ATOM if "sec.gov" in req.full_url else YAHOO_RSS)
 
     monkeypatch.setattr("src.news_sources.request.urlopen", fake_urlopen)
-    source = PublicFeedNewsSource(["ACME"], sec_user_agent="Research App user@example.com")
+    source = PublicFeedNewsSource(["ACME"], sec_user_agent="Research App user@research.org")
 
     articles = source.fetch_articles()
 
@@ -95,8 +97,8 @@ def test_public_feed_articles_ingest_into_existing_news_events(tmp_path, monkeyp
         def __exit__(self, *args):
             return None
 
-        def read(self):
-            return self.content
+        def read(self, size=-1):
+            return self.content if size < 0 else self.content[:size]
 
     def fake_urlopen(req, timeout):
         if "company_tickers.json" in req.full_url:
@@ -104,7 +106,7 @@ def test_public_feed_articles_ingest_into_existing_news_events(tmp_path, monkeyp
         return Response(SEC_ATOM if "sec.gov" in req.full_url else YAHOO_RSS)
 
     monkeypatch.setattr("src.news_sources.request.urlopen", fake_urlopen)
-    source = PublicFeedNewsSource(["ACME"], sec_user_agent="Research App user@example.com")
+    source = PublicFeedNewsSource(["ACME"], sec_user_agent="Research App user@research.org")
     inserted = ingest_news_articles(tmp_path / "research.db", source.fetch_articles())
 
     assert len(inserted) == 2
@@ -124,6 +126,37 @@ def test_public_feed_article_without_published_time_ingests(tmp_path):
 
     assert len(inserted) == 1
     assert inserted[0]["symbol"] == "ACME"
+
+
+def test_yahoo_rss_rejects_entity_expansion_payload():
+    payload = b"""<?xml version='1.0'?><!DOCTYPE rss [<!ENTITY x 'expanded'>]>
+<rss><channel><item><title>&x;</title><link>https://example.com/entity</link></item></channel></rss>"""
+
+    with pytest.raises(Exception):
+        parse_yahoo_rss(payload, "ACME")
+
+
+def test_public_feed_response_read_is_capped_at_two_mb(monkeypatch):
+    requested_sizes = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self, size=-1):
+            requested_sizes.append(size)
+            return b"x" * max(0, size)
+
+    monkeypatch.setattr("src.news_sources.request.urlopen", lambda *args, **kwargs: Response())
+    source = PublicFeedNewsSource(["ACME"])
+
+    with pytest.raises(ValueError, match="2 MB"):
+        source._fetch("https://example.com/feed", user_agent="test")
+
+    assert requested_sizes == [2 * 1024 * 1024 + 1]
 
 
 def test_default_registry_registers_public_feed_for_symbols(monkeypatch):

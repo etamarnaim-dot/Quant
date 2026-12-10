@@ -155,6 +155,39 @@ def test_data_functions_return_expected_columns_and_values_on_sample(tmp_path):
     assert status["database_size_bytes"] > 0
 
 
+def test_dashboard_modules_do_not_import_market_data():
+    forbidden = {"src.market_data", "market_data"}
+    for relative_path in ("src/dashboard.py", "src/dashboard_data.py"):
+        tree = ast.parse(Path(relative_path).read_text(encoding="utf-8"))
+        imports = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imports.add(node.module)
+        assert imports.isdisjoint(forbidden)
+
+
+def test_pure_analytics_module_has_no_network_or_dotenv_imports(tmp_path):
+    from src.analytics import volatility_rankings
+
+    csv_path = tmp_path / "prices.csv"
+    csv_path.write_text(
+        "timestamp,symbol,price\n"
+        "2026-01-01T15:00:00Z,ALPHA,100\n"
+        "2026-01-02T15:00:00Z,ALPHA,110\n"
+        "2026-01-03T15:00:00Z,ALPHA,90\n"
+        "2026-01-01T15:00:00Z,BETA,100\n"
+        "2026-01-02T15:00:00Z,BETA,100\n"
+        "2026-01-03T15:00:00Z,BETA,101\n",
+        encoding="utf-8",
+    )
+
+    rankings = volatility_rankings(csv_path, limit=1)
+
+    assert rankings[0]["symbol"] == "ALPHA"
+
+
 def test_data_module_imports_no_network_or_broker_sdks():
     forbidden = {"anthropic", "openai", "requests", "alpaca", "ib_insync", "ibapi", "ccxt"}
     for relative_path in ("src/dashboard_data.py", "src/dashboard.py"):

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from .db import DatabasePath, create_tables, insert_news_event, insert_raw_item
+from .db import DatabasePath, create_tables, fetch_news_events, insert_news_event, insert_raw_item
 from .news_sources import build_default_news_sources
 
 
@@ -31,14 +31,15 @@ def _normalize_datetime(value: str | None) -> str:
     return dt.astimezone(timezone.utc).isoformat()
 
 
-def _dedupe_key(article: dict[str, object]) -> str:
+def _dedupe_key(article: dict[str, object], symbol: str | None = None) -> str:
     href = str(article.get("url") or "").strip()
+    suffix = f"|symbol:{symbol.upper()}" if symbol else ""
     if href:
-        return "url:" + href
+        return "url:" + href + suffix
     title = str(article.get("title") or "").strip()
     content = str(article.get("content") or "").strip()
     payload = (title + "\n" + content).strip()
-    return "content:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return "content:" + hashlib.sha256(payload.encode("utf-8")).hexdigest() + suffix
 
 
 def _detect_event_type(title: str, content: str) -> str:
@@ -130,34 +131,56 @@ def ingest_news_articles(
     path.parent.mkdir(parents=True, exist_ok=True)
     create_tables(path)
 
-    seen_keys = {
-        _dedupe_key(
-            {
-                "url": row.get("url"),
-                "title": row.get("title"),
-                "content": row.get("text"),
-            }
-        )
-        for row in fetch_news_items(path)
-    }
+    existing_raw_items = fetch_news_items(path)
+    existing_events = fetch_news_events(path)
+    raw_by_id = {int(row["id"]): row for row in existing_raw_items}
+    raw_by_article_key: dict[str, int] = {}
+    seen_keys: set[str] = set()
+    for row in existing_raw_items:
+        article = {
+            "url": row.get("url"),
+            "title": row.get("title"),
+            "content": row.get("text"),
+        }
+        raw_by_article_key[_dedupe_key(article)] = int(row["id"])
+    for event in existing_events:
+        raw_row = raw_by_id.get(int(event["item_id"]))
+        if raw_row is None:
+            continue
+        article = {
+            "url": raw_row.get("url"),
+            "title": raw_row.get("title"),
+            "content": raw_row.get("text"),
+        }
+        seen_keys.add(_dedupe_key(article, str(event["symbol"])))
 
     inserted: list[dict[str, object]] = []
     for article in articles:
         normalized = normalize_news_item(article)
-        dedupe_key = _dedupe_key(normalized)
-        if dedupe_key in seen_keys:
+        base_key = _dedupe_key(normalized)
+        item_id = raw_by_article_key.get(base_key)
+
+        new_symbols = [
+            str(symbol)
+            for symbol in normalized["symbols"]
+            if _dedupe_key(normalized, str(symbol)) not in seen_keys
+        ]
+        if not new_symbols:
             continue
 
-        item_id = insert_raw_item(
-            path,
-            source=normalized["source"],
-            fetched_at=_normalize_datetime(None),
-            text=normalized["content"],
-            title=normalized["title"],
-            url=normalized["url"],
-            published_at=normalized["published_at"],
-        )
-        for symbol in normalized["symbols"]:
+        if item_id is None:
+            item_id = insert_raw_item(
+                path,
+                source=normalized["source"],
+                fetched_at=_normalize_datetime(None),
+                text=normalized["content"],
+                title=normalized["title"],
+                url=normalized["url"],
+                published_at=normalized["published_at"],
+            )
+            raw_by_article_key[base_key] = item_id
+
+        for symbol in new_symbols:
             event_id = insert_news_event(
                 path,
                 item_id=item_id,
@@ -186,7 +209,7 @@ def ingest_news_articles(
                     "published_at": normalized["published_at"],
                 }
             )
-        seen_keys.add(dedupe_key)
+            seen_keys.add(_dedupe_key(normalized, str(symbol)))
     return inserted
 
 

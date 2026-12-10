@@ -23,7 +23,7 @@ are marked in their titles. These are informational sources, not trading
 recommendations.
 
 Set `SEC_USER_AGENT` to a real contact string, for example
-`Quant Research your.name@example.com`, to enable SEC requests. Without it,
+`Quant Research analyst@your-real-domain.com`, to enable SEC requests. Without it,
 the public provider still fetches Yahoo RSS and skips SEC filings. The provider
 does not make requests until `fetch_live_news` is called with symbols.
 

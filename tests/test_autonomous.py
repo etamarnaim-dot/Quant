@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from src.autonomous import AutonomousResearchScheduler, run_autonomous_cycle
 
 
@@ -70,3 +72,28 @@ def test_autonomous_scheduler_runs_only_when_interval_is_due(tmp_path):
 
     assert first is not None
     assert skipped is None
+
+
+def test_run_forever_retries_with_capped_backoff_and_exits_on_interrupt(monkeypatch, tmp_path):
+    scheduler = AutonomousResearchScheduler(
+        db_path=tmp_path / "research.db",
+        price_path=tmp_path / "prices.csv",
+        universe=("AAPL",),
+        price_refresher=FakePriceRefresher(),
+        news_fetcher=lambda db_path, *, symbols: [],
+        interval_seconds=3600,
+    )
+    outcomes = [RuntimeError("cycle failed") for _ in range(5)]
+    outcomes.append(KeyboardInterrupt())
+    sleeps = []
+
+    def fake_run_if_due(*, now=None):
+        raise outcomes.pop(0)
+
+    monkeypatch.setattr(scheduler, "run_if_due", fake_run_if_due)
+    monkeypatch.setattr("src.autonomous.time.sleep", lambda seconds: sleeps.append(seconds))
+
+    with pytest.raises(KeyboardInterrupt):
+        scheduler.run_forever()
+
+    assert sleeps == [60, 120, 240, 480, 900]

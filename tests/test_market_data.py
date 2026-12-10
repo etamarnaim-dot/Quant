@@ -73,6 +73,34 @@ def test_quote_provider_does_not_return_future_quote(monkeypatch):
     assert quote is None
 
 
+def test_finnhub_requests_send_key_in_header_not_url(monkeypatch, tmp_path):
+    requests = []
+
+    def fake_urlopen(req, timeout):
+        requests.append(req)
+        if "stock/candle" in req.full_url:
+            payload = {"s": "ok", "t": [1767225600], "c": [100.0]}
+        else:
+            payload = {"c": 100.0, "t": 1767225600}
+        return Response(payload)
+
+    monkeypatch.setattr("src.market_data.request.urlopen", fake_urlopen)
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    end = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
+    FinnhubDailyPriceRefresher(api_key="secret-key").refresh(
+        tmp_path / "prices.csv",
+        ["AAPL"],
+        start=start,
+        end=end,
+    )
+    FinnhubQuoteProvider(api_key="secret-key").get_quote("AAPL", end)
+
+    assert len(requests) == 2
+    assert all(req.get_header("X-finnhub-token") == "secret-key" for req in requests)
+    assert all("token=" not in req.full_url for req in requests)
+
+
 def test_default_research_symbols_can_be_configured(monkeypatch):
     monkeypatch.setenv("RESEARCH_SYMBOLS", "aapl, msft, NVDA")
 

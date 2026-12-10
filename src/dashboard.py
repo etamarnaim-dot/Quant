@@ -16,7 +16,7 @@ from src.dashboard_data import (
     signal_counts,
     strategy_rankings,
 )
-from src.market_data import volatility_rankings
+from src.analytics import volatility_rankings
 
 
 st.set_page_config(page_title="Paper Trading Monitor", layout="wide")
